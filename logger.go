@@ -144,11 +144,20 @@ func (l mylogger) Error(ctx context.Context, msg string, data ...interface{}) {
 
 // Trace print sql message
 func (l mylogger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
+	elapsed := time.Since(begin)
+
+	// 慢sql回调是业务钩子，不受日志等级约束。
+	// 原先挂在下面慢日志分支里，而该分支要求LogLevel>=warn，
+	// 默认的error等级下永远不触发；且既慢又报错的sql会被error分支截走，
+	// 同样漏掉。这里只在确实超阈值时才调fc()，快查询的开销与原先一致
+	if l.slowSqlHandler != nil && l.SlowThreshold != 0 && elapsed > l.SlowThreshold {
+		sql, _ := fc()
+		l.slowSqlHandler(removeEscapeCharacter(sql), elapsed.Milliseconds())
+	}
+
 	if l.LogLevel <= logger.Silent {
 		return
 	}
-
-	elapsed := time.Since(begin)
 	switch {
 	case err != nil && l.LogLevel >= logger.Error && (!errors.Is(err, logger.ErrRecordNotFound) || !l.IgnoreRecordNotFoundError):
 		sql, rows := fc()
@@ -182,9 +191,6 @@ func (l mylogger) Trace(ctx context.Context, begin time.Time, fc func() (string,
 		sql, rows := fc()
 		sql = removeEscapeCharacter(sql)
 		slowLog := fmt.Sprintf("SLOW SQL >= %v", l.SlowThreshold)
-		if l.slowSqlHandler != nil {
-			l.slowSqlHandler(sql, int64(float64(elapsed.Nanoseconds())/1e6))
-		}
 		if rows == -1 {
 			if LocalDebug {
 				l.Printf(l.traceWarnStr, utils.FileWithLineNum(), slowLog, float64(elapsed.Nanoseconds())/1e6, "-", sql)
