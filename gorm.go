@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/itmisx/logx"
@@ -19,7 +20,7 @@ type Config struct {
 	Addrs          []string                        `mapstructure:"addrs" yaml:"addrs"`                   // 连接地址(host:port),多个以逗号分隔,Addrs[0]为master，其余为slave
 	Database       string                          `mapstructure:"database" yaml:"database"`             // 要连接的数据库
 	Charset        string                          `mapstructure:"charset" yaml:"charset"`               // 字符集
-	Debug          bool                            `mapstructure:"debug" yaml:"debug"`                   // 是否开启调试模式
+	Level          string                          `mapstructure:"level" yaml:"level"`                   // 日志等级,silent/error/warn/info,debug等同于info,默认error
 	MaxOpenConns   int                             `mapstructure:"max_open_conns" yaml:"max_open_conns"` // 设置数据库的最大打开连接数
 	MaxLifetime    int                             `mapstructure:"max_lifetime" yaml:"max_lifetime"`     // 设置连接可以重用的最长时间(单位：秒)
 	MaxIdleConns   int                             `mapstructure:"max_idle_conns" yaml:"max_idle_conns"` // 设置空闲连接池中的最大连接数
@@ -40,10 +41,10 @@ func New(cfg Config) (db *gorm.DB, err error) {
 	myLogger := NewLogger(
 		log.New(os.Stdout, "\r\n", log.LstdFlags), // io writer（日志输出的目标，前缀和日志包含的内容——译者注）
 		logger.Config{
-			SlowThreshold:             time.Second,  // 慢 SQL 阈值
-			LogLevel:                  logger.Error, // 日志级别
-			IgnoreRecordNotFoundError: true,         // 忽略ErrRecordNotFound（记录未找到）错误
-			Colorful:                  true,         // 彩色打印
+			SlowThreshold:             time.Second,           // 慢 SQL 阈值
+			LogLevel:                  parseLevel(cfg.Level), // 日志级别
+			IgnoreRecordNotFoundError: true,                  // 忽略ErrRecordNotFound（记录未找到）错误
+			Colorful:                  true,                  // 彩色打印
 		},
 		cfg.SlowSqlHandler,
 	)
@@ -86,11 +87,7 @@ func New(cfg Config) (db *gorm.DB, err error) {
 					// 以每秒上万次的速度重连并刷日志
 					time.Sleep(time.Second)
 				} else {
-					if cfg.Debug {
-						db = db.Debug()
-					} else {
-						db = db.Session(&gorm.Session{})
-					}
+					db = db.Session(&gorm.Session{})
 					sqlDB, err := db.DB()
 					if err != nil {
 						return nil, err
@@ -130,4 +127,19 @@ func New(cfg Config) (db *gorm.DB, err error) {
 		}
 	}
 	return db, nil
+}
+
+// parseLevel 将配置的日志等级转换为gorm的日志等级
+// 未配置或无法识别时，统一回落到error，避免误开全量sql日志
+func parseLevel(level string) logger.LogLevel {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "silent":
+		return logger.Silent
+	case "warn":
+		return logger.Warn
+	case "info", "debug":
+		return logger.Info
+	default:
+		return logger.Error
+	}
 }

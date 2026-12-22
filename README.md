@@ -58,7 +58,7 @@ type Config struct {
     Addrs          []string // 连接地址(host:port)，Addrs[0] 为主库，其余为从库
     Database       string
     Charset        string
-    Debug          bool
+    Level          string // 日志等级：silent/error/warn/info（debug 等同 info）
     MaxOpenConns   int // 最大连接数
     MaxIdleConns   int // 空闲连接数
     MaxLifetime    int // 连接最长存活时间，单位：秒
@@ -70,7 +70,7 @@ type Config struct {
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `Charset` | `utf8mb4` | 字符集 |
-| `Debug` | `false` | 开启后打印全部 SQL |
+| `Level` | `error` | 日志等级：`silent`/`error`/`warn`/`info`，`debug` 等同 `info` |
 | `MaxIdleConns` | `2` | 空闲连接池大小 |
 | `MaxIdleTime` | `60` | 空闲多久回收，低峰期不长期占用服务端会话 |
 | `MaxLifetime` | `300` | 连接最长存活时间 |
@@ -352,7 +352,7 @@ db, _ := gormx.New(gormx.Config{
 })
 ```
 
-开启 `Debug: true` 会打印全部 SQL，仅建议在开发环境使用。
+日志等级由 `Level` 控制：`silent` 不输出，`error` 只记录 SQL 错误，`warn` 额外记录慢 SQL，`info` 打印全部 SQL。gorm 没有 debug 等级，填 `debug` 按 `info` 处理；未配置或填了无法识别的值时回落到 `error`。`info` 会打印全部 SQL，仅建议在开发环境使用。
 
 ---
 
