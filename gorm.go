@@ -25,7 +25,10 @@ type Config struct {
 	MaxLifetime    int                             `mapstructure:"max_lifetime" yaml:"max_lifetime"`     // 设置连接可以重用的最长时间(单位：秒)
 	MaxIdleConns   int                             `mapstructure:"max_idle_conns" yaml:"max_idle_conns"` // 设置空闲连接池中的最大连接数
 	MaxIdleTime    int                             `mapstructure:"max_idle_time" yaml:"max_idle_time"`   // 设置空闲连接池中的最大连接数
-	SlowSqlHandler func(sql string, elapsed int64) // 慢sql处理器
+	SlowSqlHandler func(sql string, elapsed int64) // 慢sql处理器,仅超过阈值时触发
+	// 全量sql处理器,每条sql都触发,为nil时不产生任何额外开销。
+	// SqlEvent.Fingerprint已归一化,可直接作为聚合的key
+	SqlHandler func(e SqlEvent)
 }
 
 // New  new *gorm.DB
@@ -47,6 +50,7 @@ func New(cfg Config) (db *gorm.DB, err error) {
 			Colorful:                  true,                  // 彩色打印
 		},
 		cfg.SlowSqlHandler,
+		cfg.SqlHandler,
 	)
 
 	// 默认连接池为2

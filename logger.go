@@ -11,6 +11,7 @@ import (
 	logger "gorm.io/gorm/logger"
 	"gorm.io/gorm/utils"
 
+	"github.com/ajitpratap0/GoSQLX/pkg/fingerprint"
 	"github.com/itmisx/logx"
 )
 
@@ -51,15 +52,33 @@ func init() {
 	}
 }
 
+// SqlEvent 一条sql的执行结果，每条sql都会投递给Config.SqlHandler
+//
+// 耗时用time.Duration而不是毫秒：毫秒会把亚毫秒的查询截成0，
+// 几百万次累加下来总耗时还是0，digest统计里最该看的那一类语句就没了
+type SqlEvent struct {
+	// sql指纹，不是可执行的sql：标识符引号已去掉、字面量换成?、
+	// IN列表与批量VALUES折叠成单个?。相同形态的语句指纹一致，可直接做聚合的key
+	Fingerprint string
+	Elapsed     time.Duration // 耗时，含连接池等待与网络往返
+	Rows        int64         // 影响/返回行数，-1表示该语句不适用
+	Err         error         // 执行错误，可能是gorm.ErrRecordNotFound
+	Line        string        // 发起调用的go代码位置
+	At          time.Time     // 开始执行的时刻
+	Mode        string        // 读写分离时为master/replica，未启用读写分离或在事务中为空
+}
+
 type mylogger struct {
 	logger.Writer
 	logger.Config
 	infoStr, warnStr, errStr            string
 	traceStr, traceErrStr, traceWarnStr string
 	slowSqlHandler                      func(string, int64)
+	sqlHandler                          func(SqlEvent)
 }
 
-func NewLogger(writer logger.Writer, config logger.Config, slowSqlHandler func(string, int64)) logger.Interface {
+// NewLogger 创建日志器
+func NewLogger(writer logger.Writer, config logger.Config, slowSqlHandler func(string, int64), sqlHandler func(SqlEvent)) logger.Interface {
 	var (
 		infoStr      = "%s\n[info] "
 		warnStr      = "%s\n[warn] "
@@ -80,6 +99,7 @@ func NewLogger(writer logger.Writer, config logger.Config, slowSqlHandler func(s
 	return &mylogger{
 		Writer:         writer,
 		Config:         config,
+		sqlHandler:     sqlHandler,
 		infoStr:        infoStr,
 		warnStr:        warnStr,
 		errStr:         errStr,
@@ -146,11 +166,32 @@ func (l mylogger) Error(ctx context.Context, msg string, data ...interface{}) {
 func (l mylogger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
 	elapsed := time.Since(begin)
 
-	// 慢sql回调是业务钩子，不受日志等级约束。
-	// 原先挂在下面慢日志分支里，而该分支要求LogLevel>=warn，
+	slow := l.SlowThreshold != 0 && elapsed > l.SlowThreshold
+
+	// 下面两个回调都是业务钩子，不受日志等级约束，silent下同样触发
+
+	// 全量sql回调，为nil时连fc()都不调，没有任何额外开销
+	if l.sqlHandler != nil {
+		sql, rows := fc()
+		mode, stripped := splitResolverMode(sql)
+		normalized, err := fingerprint.Normalize(stripped)
+		if err == nil {
+			l.sqlHandler(SqlEvent{
+				Fingerprint: normalized,
+				Elapsed:     elapsed,
+				Rows:        rows,
+				Err:         err,
+				Line:        utils.FileWithLineNum(),
+				At:          begin,
+				Mode:        mode,
+			})
+		}
+	}
+
+	// 慢sql回调。原先挂在下面的慢日志分支里，而该分支要求LogLevel>=warn，
 	// 默认的error等级下永远不触发；且既慢又报错的sql会被error分支截走，
-	// 同样漏掉。这里只在确实超阈值时才调fc()，快查询的开销与原先一致
-	if l.slowSqlHandler != nil && l.SlowThreshold != 0 && elapsed > l.SlowThreshold {
+	// 同样漏掉
+	if l.slowSqlHandler != nil && slow {
 		sql, _ := fc()
 		l.slowSqlHandler(removeEscapeCharacter(sql), elapsed.Milliseconds())
 	}
@@ -187,7 +228,7 @@ func (l mylogger) Trace(ctx context.Context, begin time.Time, fc func() (string,
 					logx.String("sql", sql))
 			}
 		}
-	case elapsed > l.SlowThreshold && l.SlowThreshold != 0 && l.LogLevel >= logger.Warn:
+	case slow && l.LogLevel >= logger.Warn:
 		sql, rows := fc()
 		sql = removeEscapeCharacter(sql)
 		slowLog := fmt.Sprintf("SLOW SQL >= %v", l.SlowThreshold)
@@ -243,6 +284,25 @@ func (l mylogger) Trace(ctx context.Context, begin time.Time, fc func() (string,
 			}
 		}
 	}
+}
+
+// splitResolverMode 剥掉dbresolver加在sql前的[master]/[replica]前缀。
+// dbresolver开启TraceResolverMode后会在Trace里给sql拼上这个前缀，
+// 不剥掉的话同一条语句会按主从裂成两个digest，
+// 而事务和未标记模式下又没有前缀，还会再裂出第三个。
+// 只认这两个固定取值，避免误伤真的以[开头的sql
+func splitResolverMode(sql string) (mode, rest string) {
+	const (
+		master  = "[master] "
+		replica = "[replica] "
+	)
+	if strings.HasPrefix(sql, master) {
+		return "master", sql[len(master):]
+	}
+	if strings.HasPrefix(sql, replica) {
+		return "replica", sql[len(replica):]
+	}
+	return "", sql
 }
 
 // 去除转义字符

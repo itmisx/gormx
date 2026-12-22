@@ -63,7 +63,8 @@ type Config struct {
     MaxIdleConns   int // 空闲连接数
     MaxLifetime    int // 连接最长存活时间，单位：秒
     MaxIdleTime    int // 空闲连接最长保留时间，单位：秒
-    SlowSqlHandler func(sql string, elapsed int64)
+    SlowSqlHandler func(sql string, elapsed int64) // 仅超过阈值时触发
+    SqlHandler     func(e SqlEvent)                // 每条 sql 都触发
 }
 ```
 
@@ -76,6 +77,7 @@ type Config struct {
 | `MaxLifetime` | `300` | 连接最长存活时间 |
 | `MaxOpenConns` | `0`（不限制） | 最大连接数 |
 | `SlowSqlHandler` | `nil` | 慢 SQL 回调，见[日志与慢查询](#日志与慢查询) |
+| `SqlHandler` | `nil` | 全量 SQL 回调，见 [SQL 统计](#sql-统计) |
 
 > [!IMPORTANT]
 > `MaxLifetime` 默认 300 秒是**有意取小**的。设为 0 表示连接永久复用，但服务端到点会主动断开（MySQL `wait_timeout` 默认 28800 秒），客户端再复用就会报 `invalid connection`——典型表现是低峰期后第一批请求偶发失败。链路中间若有 SLB、ProxySQL、K8s conntrack，它们的空闲超时通常只有 5~15 分钟，300 秒能一并兜住。
@@ -352,7 +354,84 @@ db, _ := gormx.New(gormx.Config{
 })
 ```
 
-日志等级由 `Level` 控制：`silent` 不输出，`error` 只记录 SQL 错误，`warn` 额外记录慢 SQL，`info` 打印全部 SQL。gorm 没有 debug 等级，填 `debug` 按 `info` 处理；未配置或填了无法识别的值时回落到 `error`。`info` 会打印全部 SQL，仅建议在开发环境使用。
+日志等级由 `Level` 控制：
+
+| 取值 | 输出 |
+| :--- | :--- |
+| `silent` | 不输出 |
+| `error` | 仅 SQL 错误 |
+| `warn` | 额外记录慢 SQL |
+| `info` / `debug` | 全部 SQL，建议仅开发环境使用 |
+
+gorm 没有 debug 等级，`debug` 按 `info` 处理；未配置或取值无法识别时回落到 `error`。
+
+> [!NOTE]
+> `SlowSqlHandler` 与 `SqlHandler` 是业务钩子，不受 `Level` 约束，`silent` 下同样触发，既慢又报错的 SQL 也会回调。
+>
+> SQL 一律不做参数插值，所有等级下日志与 `SlowSqlHandler` 都只显示 `?`，不含参数值。
+
+---
+
+## SQL 统计
+
+`SlowSqlHandler` 只在超过阈值时触发，看不到调用量大但单次不慢的语句，而这类语句的总耗时往往更高。`SqlHandler` 对每条 SQL 都触发，`SqlEvent.Fingerprint` 是归一化后的 SQL 指纹，可直接作为聚合的 key，在进程内复现 `events_statements_summary_by_digest` 的效果。
+
+为 `nil` 时不产生任何额外开销，连 SQL 文本都不会取。
+
+### 用法
+
+```go
+type stat struct {
+    Count int64
+    Total time.Duration
+    Line  string
+}
+
+var (
+    mu    sync.Mutex
+    stats = map[string]*stat{}
+)
+
+db, _ := gormx.New(gormx.Config{
+    // ...
+    SqlHandler: func(e gormx.SqlEvent) {
+        mu.Lock()
+        defer mu.Unlock()
+        s, ok := stats[e.Fingerprint]
+        if !ok {
+            s = &stat{Line: e.Line}
+            stats[e.Fingerprint] = s
+        }
+        s.Count++
+        s.Total += e.Elapsed
+    },
+})
+```
+
+### SqlEvent
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `Fingerprint` | `string` | 归一化后的 SQL 指纹 |
+| `Elapsed` | `time.Duration` | 耗时，含连接池等待与网络往返 |
+| `Rows` | `int64` | 影响/返回行数，`-1` 表示该语句不适用 |
+| `Err` | `error` | 执行错误，可能是 `gorm.ErrRecordNotFound` |
+| `Line` | `string` | 发起调用的 Go 代码位置 |
+| `At` | `time.Time` | 开始执行的时刻 |
+| `Mode` | `string` | `master`/`replica`，未启用读写分离或在事务中为空 |
+
+> [!IMPORTANT]
+> `Fingerprint` 不是可执行的 SQL：标识符引号已去掉、字面量换成 `?`、`IN` 列表与批量 `VALUES` 折叠成单个 `?`，由 [GoSQLX](https://github.com/ajitpratap0/GoSQLX) 的 `fingerprint.Normalize` 计算。因此参数个数不同的同一条语句会收敛到同一指纹，`db.Raw`/`db.Exec` 里手写的字面量同样覆盖。
+
+### 和 performance_schema 的分工
+
+| | `SqlHandler` | `events_statements_summary_by_digest` |
+| :--- | :--- | :--- |
+| 耗时口径 | 客户端，含连接池等待与网络往返 | 服务端执行时间 |
+| 归因 | 到具体服务与 Go 代码行 | 只到实例，混合所有客户端 |
+| 扫描行数 / 索引 / 临时表 | 不可见 | `SUM_ROWS_EXAMINED`、`SUM_NO_INDEX_USED` 等 |
+
+两者耗时的差值可用于定位瓶颈：差距大说明卡在连接池或网络，而非 SQL 本身。
 
 ---
 
