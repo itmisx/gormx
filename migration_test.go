@@ -3,6 +3,7 @@ package gormx
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -95,6 +96,10 @@ func newTestDB(t *testing.T) *gorm.DB {
 	limitPool(t, db)
 
 	t.Cleanup(func() {
+		// 注册表是全局的，清掉以免后面的用例用到已关闭的连接
+		migrationParamsMu.Lock()
+		migrationParams = make(map[string]*Migration)
+		migrationParamsMu.Unlock()
 		// 先关业务连接池，避免残留的回填协程继续持有连接妨碍 DROP DATABASE
 		if sqlDB, err := db.DB(); err == nil {
 			sqlDB.Close()
@@ -195,10 +200,16 @@ func TestRedirectTableSQL(t *testing.T) {
 			want: "DELETE FROM `dw_user_ghost` WHERE id = ?",
 		},
 		{
-			name:     "只替换第一次出现，子查询仍读原表",
-			sql:      "DELETE FROM `dw_user` WHERE id IN (SELECT id FROM `dw_user` WHERE n > ?)",
+			name:     "子查询中的原表一并替换",
+			sql:      "DELETE FROM `dw_user` WHERE id IN (SELECT id FROM (SELECT `dw_user`.`id` FROM `dw_user` WHERE n > ?) t)",
 			oldTable: "dw_user", newTable: "dw_user_ghost",
-			want: "DELETE FROM `dw_user_ghost` WHERE id IN (SELECT id FROM `dw_user` WHERE n > ?)",
+			want: "DELETE FROM `dw_user_ghost` WHERE id IN (SELECT id FROM (SELECT `dw_user_ghost`.`id` FROM `dw_user_ghost` WHERE n > ?) t)",
+		},
+		{
+			name:     "与表名相同的列名不替换",
+			sql:      "UPDATE `status` SET `status`=? WHERE `status`.`id` = ? AND `status` = ?",
+			oldTable: "status", newTable: "ghost",
+			want: "UPDATE `ghost` SET `status`=? WHERE `ghost`.`id` = ? AND `status` = ?",
 		},
 		{
 			name:     "表名是其他标识符的前缀时不会误替换",
@@ -519,8 +530,8 @@ func (l *countingLogger) statements() []string {
 	return append([]string(nil), l.sql...)
 }
 
-// Hook 是每次 DML 都会走到的热路径，没有迁移进行时不允许产生任何额外查询
-func TestMigrationHookNoExtraQuery(t *testing.T) {
+// 没有迁移进行时，每次写入只多一条状态查询，批量写入也不例外
+func TestMigrationHookQueryCount(t *testing.T) {
 	db := newTestDB(t)
 	createTable(t, db, "dw_user", dwColumns)
 	if err := db.Migrator().AutoMigrate(&migrationLog{}); err != nil {
@@ -537,6 +548,7 @@ func TestMigrationHookNoExtraQuery(t *testing.T) {
 		do   func() error
 	}{
 		{"INSERT", func() error { return db.Create(row).Error }},
+		{"批量 INSERT", func() error { return db.Create(&[]dwUser{{Name: "x"}, {Name: "y"}, {Name: "z"}}).Error }},
 		{"UPDATE", func() error {
 			return db.Model(&dwUser{}).Where("id = ?", row.ID).Update("name", "b").Error
 		}},
@@ -546,14 +558,14 @@ func TestMigrationHookNoExtraQuery(t *testing.T) {
 		if err := c.do(); err != nil {
 			t.Fatalf("%s 失败：%v", c.name, err)
 		}
-		if got := counter.statements(); len(got) != 1 {
-			t.Errorf("%s 期望只执行 1 条 SQL，实际 %d 条：%v", c.name, len(got), got)
+		if got := counter.statements(); len(got) != 2 {
+			t.Errorf("%s 期望执行 2 条 SQL，实际 %d 条：%v", c.name, len(got), got)
 		}
 	}
 }
 
-// 其他实例发起的迁移，本实例要能通过定期刷新感知到并开始双写
-func TestMigrationCachePicksUpOtherInstance(t *testing.T) {
+// 其他实例发起或完成的迁移，本实例的下一次写入就要感知到
+func TestMigrationPicksUpOtherInstance(t *testing.T) {
 	db := newTestDB(t)
 	createTable(t, db, "dw_user", dwColumns)
 	createTable(t, db, "dw_user_ghost", dwColumns)
@@ -576,20 +588,11 @@ func TestMigrationCachePicksUpOtherInstance(t *testing.T) {
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	// 刷新之前本实例还感知不到
-	if err := db.Create(&dwUser{Name: "during"}).Error; err != nil {
-		t.Fatalf("插入失败：%v", err)
-	}
-	if g := rowCount(t, db, "dw_user_ghost"); g != 0 {
-		t.Errorf("刷新前不应双写，影子表实际 %d 行", g)
-	}
-	// 刷新后开始双写（后台协程按 ShadowTableRefreshInterval 做同样的事）
-	refreshShadowTables()
 	if err := db.Create(&dwUser{Name: "after"}).Error; err != nil {
 		t.Fatalf("插入失败：%v", err)
 	}
 	if g := rowCount(t, db, "dw_user_ghost"); g != 1 {
-		t.Errorf("刷新后应开始双写，影子表期望 1 行，实际 %d 行", g)
+		t.Errorf("应立即开始双写，影子表期望 1 行，实际 %d 行", g)
 	}
 
 	// 迁移完成后同样要能感知到并停止双写
@@ -597,7 +600,6 @@ func TestMigrationCachePicksUpOtherInstance(t *testing.T) {
 		Update("status", migrationStatus_completed).Error; err != nil {
 		t.Fatal(err)
 	}
-	refreshShadowTables()
 	if err := db.Create(&dwUser{Name: "done"}).Error; err != nil {
 		t.Fatalf("插入失败：%v", err)
 	}
@@ -606,19 +608,62 @@ func TestMigrationCachePicksUpOtherInstance(t *testing.T) {
 	}
 }
 
-// 进程重启后要能接上此前未完成的迁移，不必等定时刷新
-func TestMigrationCacheInitOnRegister(t *testing.T) {
+// 进程重启后要能接上此前未完成的迁移
+func TestMigrationResumeOnRegister(t *testing.T) {
 	db := newTestDB(t)
 	createTable(t, db, "dw_user", dwColumns)
 	createTable(t, db, "dw_user_ghost", dwColumns)
 	markMigrating(t, db, "dw_user", "dw_user_ghost")
-	// 注册即刻生效，中间没有任何刷新
 	NewMigration(db, "dw_user", nil, nil, nil, "alter table dw_user add column c1 int")
 	if err := db.Create(&dwUser{Name: "a"}).Error; err != nil {
 		t.Fatalf("插入失败：%v", err)
 	}
 	if g := rowCount(t, db, "dw_user_ghost"); g != 1 {
 		t.Errorf("注册后应立即开始双写，影子表期望 1 行，实际 %d 行", g)
+	}
+}
+
+// 业务事务先建立快照、之后其他实例才登记迁移，事务内的写入也要双写
+func TestMigrationVisibleInsideOldSnapshot(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "dw_user", dwColumns)
+	createTable(t, db, "dw_user_ghost", dwColumns)
+	if err := db.Migrator().AutoMigrate(&migrationLog{}); err != nil {
+		t.Fatal(err)
+	}
+	NewMigration(db, "dw_user", nil, nil, nil, "alter table dw_user add column c1 int")
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var logs []migrationLog
+		if err := tx.Find(&logs).Error; err != nil { // 建立快照
+			return err
+		}
+		markMigrating(t, db, "dw_user", "dw_user_ghost")
+		return tx.Create(&dwUser{Name: "a"}).Error
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := rowCount(t, db, "dw_user_ghost"); g != 1 {
+		t.Errorf("影子表期望 1 行，实际 %d 行", g)
+	}
+}
+
+// 查不到迁移状态时写入必须失败并回滚，不能只写原表
+func TestMigrationStateQueryFailureRejectsWrite(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "dw_user", dwColumns)
+	NewMigration(db, "dw_user", nil, nil, nil, "alter table dw_user add column c1 int")
+	// 记录表不存在：从未迁移过，正常写入
+	if err := db.Create(&dwUser{Name: "a"}).Error; err != nil {
+		t.Fatalf("没有迁移记录表时应能写入：%v", err)
+	}
+	// 记录表缺列，查询必然报错
+	createTable(t, db, "gorm_migration_log", "id INT")
+	if err := db.Create(&dwUser{Name: "b"}).Error; err == nil {
+		t.Error("查询迁移状态失败时写入应返回错误")
+	}
+	if n := rowCount(t, db, "dw_user"); n != 1 {
+		t.Errorf("失败的写入应回滚，期望 1 行，实际 %d 行", n)
 	}
 }
 
@@ -766,8 +811,8 @@ func TestMigrationStartEmptyTable(t *testing.T) {
 		Order("id desc").Take(&rec).Error; err != nil {
 		t.Fatalf("未产生迁移记录：%v", err)
 	}
-	if rec.EndID != 0 || rec.TotalRecords != 0 {
-		t.Errorf("空表期望 EndID=0 TotalRecords=0，实际 EndID=%d TotalRecords=%d", rec.EndID, rec.TotalRecords)
+	if rec.TotalRecords != 0 {
+		t.Errorf("空表期望 TotalRecords=0，实际 %d", rec.TotalRecords)
 	}
 	waitFor(t, 30*time.Second, "空表迁移完成", func() bool {
 		var r migrationLog
@@ -798,11 +843,10 @@ func TestMigrationRefuseSwitchToEmptyShadow(t *testing.T) {
 	var rec migrationLog
 	db.Model(&migrationLog{}).Where("old_table_name = ?", "st_user").Order("id desc").Take(&rec)
 
-	// 用一条能走 online ddl 的语句启动，避免再生成新的迁移记录，
-	// 让回填协程直接消费上面构造的这条
+	// 变更与记录中的不同，Start 不会执行它，但会续跑上面构造的迁移
 	m := NewMigration(db, "st_user", nil, nil, nil, "alter table st_user add column age int")
-	if err := m.Start(); err != nil {
-		t.Fatalf("Start 失败：%v", err)
+	if err := m.Start(); !errors.Is(err, ErrMigrationInProgress) {
+		t.Fatalf("已有其他变更在执行，期望 ErrMigrationInProgress，实际：%v", err)
 	}
 	time.Sleep(500 * time.Millisecond) // 给回填协程足够的时间尝试切换
 
@@ -950,7 +994,8 @@ func TestMigrationBackfillMaxIDDeleted(t *testing.T) {
 	}
 
 	m := NewMigration(db, "st_user", nil, nil, nil, "alter table st_user add index idx_name (name)")
-	if err := m.Start(); err != nil {
+	// 变更与记录中的不同，不会执行，但会续跑上面构造的迁移
+	if err := m.Start(); !errors.Is(err, ErrMigrationInProgress) {
 		t.Fatalf("Start 失败：%v", err)
 	}
 	// 回填必须能够收敛，而不是无限空转
@@ -1249,5 +1294,250 @@ func TestMigrationStartCopyFallback(t *testing.T) {
 	}
 	if n := rowCount(t, db, backup.OldTableBackupName); n != total {
 		t.Errorf("迁移已完成，不应再往备份表双写，期望 %d 行，实际 %d 行", total, n)
+	}
+}
+
+// 登记迁移之前就已执行、尚未提交的写入没有双写，切换后不能丢失
+func TestMigrationKeepsUncommittedWrites(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "st_user", "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50)")
+	rows := make([]stUser, 1000)
+	for i := range rows {
+		rows[i].Name = "old"
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 用原生 SQL 模拟检查迁移状态早于登记的写入
+	tx := db.Begin()
+	for _, sql := range []string{
+		"INSERT INTO st_user (name) VALUES ('new')",
+		"UPDATE st_user SET name = 'changed' WHERE id = 1",
+		"DELETE FROM st_user WHERE id = 2",
+	} {
+		if err := tx.Exec(sql).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := NewMigration(db, "st_user", nil, nil, nil, "alter table st_user modify column name varchar(10)")
+	if err := db.Migrator().AutoMigrate(&migrationLog{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareCopyMigration(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { time.Sleep(500 * time.Millisecond); tx.Commit() }()
+	if err := m.Start(); err != nil { // 发现已有迁移，启动回填
+		t.Fatal(err)
+	}
+	waitFor(t, 30*time.Second, "迁移完成", func() bool {
+		return m.GetMigrateTempTable(migrationStatus_completed) != ""
+	})
+	var got []stUser
+	db.Where("id IN ?", []int{1, 2, 1001}).Order("id").Find(&got)
+	if len(got) != 2 || got[0].Name != "changed" || got[1].Name != "new" {
+		t.Errorf("未提交的写入丢失：%+v", got)
+	}
+	if n := rowCount(t, db, "st_user"); n != 1000 {
+		t.Errorf("期望 1000 行，实际 %d 行", n)
+	}
+}
+
+// 按主键删除等语句会用原表名限定列，迁移期间也要能双写
+func TestMigrationDualWriteQualifiedColumn(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "dw_user", dwColumns)
+	createTable(t, db, "dw_user_ghost", dwColumns)
+	markMigrating(t, db, "dw_user", "dw_user_ghost")
+	NewMigration(db, "dw_user", nil, nil, nil, "alter table dw_user add column c1 int")
+	rows := []dwUser{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}, {Name: "e"}}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	for name, do := range map[string]func() error{
+		"按主键删除":   func() error { return db.Delete(&dwUser{ID: rows[0].ID}).Error },
+		"按多个主键删除": func() error { return db.Delete(&dwUser{}, []int{rows[1].ID, rows[2].ID}).Error },
+		"限定列更新": func() error {
+			return db.Model(&dwUser{}).Where("`dw_user`.`id` = ?", rows[3].ID).Update("name", "x").Error
+		},
+		"带 LIMIT 删除": func() error {
+			return db.Where("`dw_user`.`id` = ?", rows[4].ID).Limit(1).Delete(&dwUser{}).Error
+		},
+	} {
+		if err := do(); err != nil {
+			t.Errorf("%s 失败：%v", name, err)
+		}
+	}
+	if n := rowCount(t, db, "dw_user"); n != 1 {
+		t.Errorf("原表期望剩 1 行，实际 %d 行", n)
+	}
+	assertSameRows(t, db, "dw_user", "dw_user_ghost")
+}
+
+// 已有其他变更在执行时必须报错，且不能改动原表；同一变更重复启动则返回 nil
+func TestMigrationStartWhileInProgress(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "st_user", "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50)")
+	rows := make([]stUser, 1000)
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	const alter = "alter table st_user modify column name varchar(10)"
+	m := NewMigration(db, "st_user", nil, nil, nil, alter)
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewMigration(db, "st_user", nil, nil, nil, alter+" ;\n").Start(); err != nil {
+		t.Errorf("同一变更应返回 nil，实际：%v", err)
+	}
+	other := NewMigration(db, "st_user", nil, nil, nil, "alter table st_user add column age int")
+	if err := other.Start(); !errors.Is(err, ErrMigrationInProgress) {
+		t.Errorf("期望 ErrMigrationInProgress，实际：%v", err)
+	}
+	waitFor(t, 30*time.Second, "迁移完成", func() bool {
+		return m.GetMigrateTempTable(migrationStatus_completed) != ""
+	})
+	// 完成后重试即可成功
+	if err := other.Start(); err != nil {
+		t.Fatalf("前一个迁移完成后应能执行：%v", err)
+	}
+	if !db.Migrator().HasColumn("st_user", "age") {
+		t.Error("变更没有生效")
+	}
+}
+
+// 迁移锁一直被占用时必须报错，不能返回 nil
+func TestMigrationStartLockBusy(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "st_user", "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50)")
+	wait := migrateLockWait
+	migrateLockWait = time.Second
+	defer func() { migrateLockWait = wait }()
+	m := NewMigration(db, "st_user", nil, nil, nil, "alter table st_user add column age int")
+	err := m.withMigrateLock(func() error { return m.Start() })
+	if !errors.Is(err, ErrMigrationInProgress) {
+		t.Errorf("期望 ErrMigrationInProgress，实际：%v", err)
+	}
+}
+
+// 一张表的迁移记录被锁住时，不影响其他表迁移
+func TestMigrationTablesIndependent(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "st_user", "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50)")
+	markMigrating(t, db, "other", "other_ghost")
+	tx := db.Begin()
+	defer tx.Rollback()
+	if err := tx.Exec("SELECT * FROM gorm_migration_log WHERE id = 1 FOR UPDATE").Error; err != nil {
+		t.Fatal(err)
+	}
+	m := NewMigration(db, "st_user", nil, nil, nil, "alter table st_user modify column name varchar(10)")
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "不受其他表影响完成迁移", func() bool {
+		return m.GetMigrateTempTable(migrationStatus_completed) != ""
+	})
+}
+
+// 回填遇到临时错误要自动重试
+func TestMigrationBackfillRetry(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "st_user", "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50)")
+	if err := db.Create(&[]stUser{{Name: "a"}, {Name: "b"}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	m := NewMigration(db, "st_user", nil, nil, nil, "alter table st_user modify column name varchar(10)")
+	if err := db.Migrator().AutoMigrate(&migrationLog{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareCopyMigration(); err != nil {
+		t.Fatal(err)
+	}
+	// 影子表暂时不可用，回填必然失败
+	shadow := m.GetMigrateTempTable(migrationStatus_in_progress)
+	if err := db.Exec("RENAME TABLE " + shadow + " TO hidden").Error; err != nil {
+		t.Fatal(err)
+	}
+	go m.backfillLoop()
+	time.Sleep(600 * time.Millisecond)
+	if err := db.Exec("RENAME TABLE hidden TO " + shadow).Error; err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, "恢复后完成迁移", func() bool {
+		return m.GetMigrateTempTable(migrationStatus_completed) != ""
+	})
+	if n := rowCount(t, db, "st_user"); n != 2 {
+		t.Errorf("期望 2 行，实际 %d 行", n)
+	}
+}
+
+// 切换后、标记完成前崩溃：再次启动应补记完成，不能重复切换，也不能一直停在进行中
+func TestMigrationCrashAfterSwitch(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "st_user", "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50)")
+	if err := db.Create(&[]stUser{{Name: "a"}, {Name: "b"}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	const alter = "alter table st_user modify column name varchar(10)"
+	m := NewMigration(db, "st_user", nil, nil, nil, alter)
+	// 让标记完成这一步失败，等价于在这一刻崩溃
+	crash := errors.New("crash")
+	name := "test:crash"
+	if err := db.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+		if v, ok := tx.Statement.Dest.(map[string]interface{}); ok && v["status"] != nil {
+			tx.AddError(crash)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().AutoMigrate(&migrationLog{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.prepareCopyMigration(); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	for i := 0; i < 10 && err == nil; i++ {
+		_, err = m.backfillBatch()
+	}
+	if !errors.Is(err, crash) {
+		t.Fatalf("应在标记完成时失败，实际：%v", err)
+	}
+	if err := db.Callback().Update().Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	// 切换后、恢复前的写入不能受影响
+	if err := db.Create(&stUser{Name: "c"}).Error; err != nil {
+		t.Fatalf("恢复前写入失败：%v", err)
+	}
+
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "补记完成", func() bool {
+		return m.GetMigrateTempTable(migrationStatus_completed) != ""
+	})
+	if n := rowCount(t, db, "st_user"); n != 3 {
+		t.Errorf("期望 3 行，实际 %d 行", n)
+	}
+	var backups []string
+	db.Raw("SHOW TABLES LIKE 'st_user\\_old\\_%'").Scan(&backups)
+	var rec migrationLog
+	db.Take(&rec)
+	if len(backups) != 1 || backups[0] != rec.OldTableBackupName {
+		t.Errorf("应只切换一次，备份表 %v，记录为 %q", backups, rec.OldTableBackupName)
+	}
+}
+
+// 语句首尾的空白、换行和分号不影响执行
+func TestMigrationStartTrailingSemicolon(t *testing.T) {
+	db := newTestDB(t)
+	createTable(t, db, "st_user", "id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50)")
+	m := NewMigration(db, "st_user", nil, nil, nil, "\n alter table st_user add column age int ; \n")
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if !db.Migrator().HasColumn("st_user", "age") {
+		t.Error("变更没有生效")
 	}
 }

@@ -64,6 +64,7 @@ type migrationLog struct {
 	TotalRecords       int64  `gorm:"column:total_records;type:bigint;comment:总的迁移条数"`
 	CompletedRecords   int64  `gorm:"column:completed_records;type:bigint;comment:已完成的迁移条数"`
 	Status             int    `gorm:"column:status;type:int;default:0;comment:迁移状态 0-未开始 1-进行中 2-已完成"`
+	AlterSQL           string `gorm:"column:alter_sql;type:text;comment:执行的变更语句，用于判断是否为同一变更"`
 	CreatedAt          int64  `gorm:"column:created_at;type:bigint;comment:创建时间"`
 }
 
@@ -99,73 +100,36 @@ func setMigrationParam(table string, m *Migration) {
 	migrationParams[table] = m
 }
 
-func listMigrationParams() []*Migration {
-	migrationParamsMu.RLock()
-	defer migrationParamsMu.RUnlock()
-	ms := make([]*Migration, 0, len(migrationParams))
-	for _, m := range migrationParams {
-		ms = append(ms, m)
-	}
-	return ms
-}
+// shadowQueryTimeout 写入时查询迁移状态的超时时间，避免连接池占满时一直等待
+const shadowQueryTimeout = time.Second * 3
 
-// 影子表名缓存，表名 -> 影子表名，空串表示该表当前没有迁移在进行
+// shadowTableForWrite 供 Hook 判断本次写入是否需要双写，返回影子表名，空串表示没有迁移在进行
 //
-// Hook 每次 DML 都要判断所在表是否处于迁移中。若每次都查库，一次写入会多出 4 条查询
-// （Migrator().HasTable 内部还要先 SELECT DATABASE() 并查 information_schema.SCHEMATA），
-// 且这些查询都走主库，读写分离在这条路径上等于失效。
-// 而绝大多数时间根本没有迁移在进行，这个代价是白付的。
-// 因此把状态缓存在内存里，Hook 只读缓存：
-// 本进程发起的迁移与切换会立即更新缓存，另有后台协程定期刷新，
-// 以便感知其他实例发起或完成的迁移
-var (
-	shadowTableMu     sync.RWMutex
-	shadowTables      = make(map[string]string)
-	shadowRefreshOnce sync.Once
-)
-
-// ShadowTableRefreshInterval 影子表状态的刷新间隔
-//
-// 多实例部署时，其他实例发起迁移后，本实例最多延迟这么久才开始双写。
-// 这段延迟是安全的：这期间的写入虽然没有双写，但都落在原表里，
-// 随后会被历史数据回填带到影子表。真正不能有延迟的是切换工作表那一刻，
-// 而切换由 RENAME 的排他元数据锁保证——它会等所有正在写这两张表的事务提交
-var ShadowTableRefreshInterval = time.Second * 3
-
-func loadShadowTable(table string) string {
-	shadowTableMu.RLock()
-	defer shadowTableMu.RUnlock()
-	return shadowTables[table]
-}
-
-func storeShadowTable(table, shadow string) {
-	shadowTableMu.Lock()
-	defer shadowTableMu.Unlock()
-	shadowTables[table] = shadow
-}
-
-// refreshShadowTables 刷新所有已注册表的迁移状态
-func refreshShadowTables() {
-	for _, m := range listMigrationParams() {
-		storeShadowTable(m.TableName, m.GetMigrateTempTable(migrationStatus_in_progress))
+// 每次写入都直接查主库，因此其他实例发起或完成的迁移立即可见。
+// 查询失败时返回错误，使本次写入失败，不能当作“没有迁移”而只写原表。
+// 必须用独立的连接查询：业务事务的快照可能早于迁移登记，在事务内会查不到
+func shadowTableForWrite(tx *gorm.DB) (string, error) {
+	stmt := tx.Statement
+	m := getMigrationParam(stmt.Table)
+	if m == nil {
+		return "", nil
 	}
-}
-
-// startShadowTableRefresher 启动后台刷新协程，整个进程只启动一次
-func startShadowTableRefresher() {
-	shadowRefreshOnce.Do(func() {
-		go func() {
-			interval := ShadowTableRefreshInterval
-			if interval < time.Second {
-				interval = time.Second
-			}
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for range ticker.C {
-				refreshShadowTables()
-			}
-		}()
-	})
+	// 批量写入时 Hook 会被逐行回调，只在第一行查询，其余行沿用结果
+	const settingKey = "gormx:shadow_table"
+	kind := stmt.ReflectValue.Kind()
+	if (kind == reflect.Slice || kind == reflect.Array) && stmt.CurDestIndex > 0 {
+		if v, ok := stmt.Settings.Load(settingKey); ok {
+			return v.(string), nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(stmt.Context, shadowQueryTimeout)
+	defer cancel()
+	table, err := m.queryShadowTable(ctx, migrationStatus_in_progress)
+	if err != nil {
+		return "", fmt.Errorf("query migration state of %s failed: %w", stmt.Table, err)
+	}
+	stmt.Settings.Store(settingKey, table)
+	return table, nil
 }
 
 func NewMigration(
@@ -185,10 +149,6 @@ func NewMigration(
 		AlterSQL:        alterSQL,
 	}
 	setMigrationParam(tableName, m)
-	// 立即同步一次状态，这样进程重启后能接上此前未完成的迁移，
-	// 不必等到第一次定时刷新
-	storeShadowTable(tableName, m.GetMigrateTempTable(migrationStatus_in_progress))
-	startShadowTableRefresher()
 	return m
 }
 
@@ -197,19 +157,25 @@ func NewMigration(
 // m.DB / m.TableName / m.AfterXxxHook 全部不可用。
 // Hook 内一律通过 migrationParams[stmt.Table] 取到 NewMigration 创建的真实实例。
 
-// redirectTableSQL 把已构建好的语句重定向到影子表
-// gorm 生成的 UPDATE/DELETE 会把目标表放在最前面且用反引号包裹，因此只替换第一次出现；
-// 子查询中若引用了原表则保持不变（读取仍应落在原表）
+// redirectTableSQL 把 UPDATE / DELETE 中的原表全部换成影子表，找不到原表时返回错误
+//
+// 只替换表名位置上的，因为列名可能与表名相同
 func redirectTableSQL(rawSQL, oldTable, newTable string) (string, error) {
 	if oldTable == "" || newTable == "" {
 		return "", errors.New("empty table name, can not redirect sql")
 	}
-	quoted := "`" + oldTable + "`"
-	if !strings.Contains(rawSQL, quoted) {
-		// 定位不到目标表就必须放弃，否则语句会打回原表造成重复执行
+	oldQuoted, newQuoted := "`"+oldTable+"`", "`"+newTable+"`"
+	newSQL := strings.NewReplacer(
+		"UPDATE "+oldQuoted, "UPDATE "+newQuoted,
+		"FROM "+oldQuoted, "FROM "+newQuoted,
+		"JOIN "+oldQuoted, "JOIN "+newQuoted,
+		oldQuoted+".", newQuoted+".",
+	).Replace(rawSQL)
+	if newSQL == rawSQL {
+		// 定位不到原表就必须放弃，否则语句会打回原表造成重复执行
 		return "", fmt.Errorf("can not locate table %s in sql: %s", oldTable, rawSQL)
 	}
-	return strings.Replace(rawSQL, quoted, "`"+newTable+"`", 1), nil
+	return newSQL, nil
 }
 
 // 双写会话
@@ -223,8 +189,10 @@ func doubleWriteSession(tx *gorm.DB) *gorm.DB {
 func (m *Migration) AfterCreate(tx *gorm.DB) error {
 	stmt := tx.Statement
 	_m := getMigrationParam(stmt.Table)
-	// 读缓存，不查库：这是每次 DML 都会走到的热路径
-	newTable := loadShadowTable(stmt.Table)
+	newTable, err := shadowTableForWrite(tx)
+	if err != nil {
+		return err
+	}
 	if newTable != "" {
 		if _, ok := tx.Statement.Settings.Load("after_create_done"); ok {
 			return nil
@@ -249,8 +217,10 @@ func (m *Migration) AfterCreate(tx *gorm.DB) error {
 func (m *Migration) AfterUpdate(tx *gorm.DB) error {
 	stmt := tx.Statement
 	_m := getMigrationParam(stmt.Table)
-	// 读缓存，不查库：这是每次 DML 都会走到的热路径
-	newTable := loadShadowTable(stmt.Table)
+	newTable, err := shadowTableForWrite(tx)
+	if err != nil {
+		return err
+	}
 	if newTable != "" {
 		// 这里不能用 Table(newTable)，Exec 执行的是原始 SQL 文本，不会读取 Statement.Table
 		sql, err := redirectTableSQL(stmt.SQL.String(), stmt.Table, newTable)
@@ -273,8 +243,10 @@ func (m *Migration) AfterUpdate(tx *gorm.DB) error {
 func (m *Migration) AfterDelete(tx *gorm.DB) error {
 	stmt := tx.Statement
 	_m := getMigrationParam(stmt.Table)
-	// 读缓存，不查库：这是每次 DML 都会走到的热路径
-	newTable := loadShadowTable(stmt.Table)
+	newTable, err := shadowTableForWrite(tx)
+	if err != nil {
+		return err
+	}
 	if newTable != "" {
 		sql, err := redirectTableSQL(stmt.SQL.String(), stmt.Table, newTable)
 		if err != nil {
@@ -298,16 +270,38 @@ func (m *Migration) GetMigrateTempTable(status migrationStatus) string {
 	if m == nil || m.DB == nil || m.TableName == "" {
 		return ""
 	}
-	// 迁移记录表由 NewMigration/Start 负责建立，这里不再做 HasTable + AutoMigrate：
-	// 那两步会额外产生三条 information_schema 查询，而本方法会被定时刷新反复调用。
-	// 表不存在时查询会报错并返回空串，语义上等价于“没有迁移在进行”
-	var record migrationLog
-	m.DB.Clauses(dbresolver.Write).Model(&migrationLog{}).
+	table, _ := m.queryShadowTable(context.Background(), status)
+	return table
+}
+
+// queryShadowTable 查询该表最近一次处于指定状态的迁移所用的影子表名，没有则返回空串
+func (m *Migration) queryShadowTable(ctx context.Context, status migrationStatus) (string, error) {
+	record, err := m.queryMigrationLog(ctx, status)
+	if err != nil || record == nil {
+		return "", err
+	}
+	return record.NewTableName, nil
+}
+
+// queryMigrationLog 查询该表最近一条处于指定状态的迁移记录，没有则返回 nil
+//
+// 固定查主库，避免主从延迟。迁移记录表不存在说明从未迁移过，不算错误
+func (m *Migration) queryMigrationLog(ctx context.Context, status migrationStatus) (*migrationLog, error) {
+	// 用 Find 而不是 Take：没有迁移是常态，Take 会每次都打一条 record not found 日志
+	var records []migrationLog
+	err := m.DB.WithContext(ctx).Clauses(dbresolver.Write).
 		Where("old_table_name = ?", m.TableName).
 		Where("status = ?", int(status)).
 		Order("id desc").
-		Take(&record)
-	return record.NewTableName
+		Limit(1).
+		Find(&records).Error
+	if err != nil && !isTableNotExist(err) {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return nil, nil
+	}
+	return &records[0], nil
 }
 
 // MySQL 在不支持所请求的 online ddl 算法时返回的错误码
@@ -347,11 +341,15 @@ func isOnlineDDLUnsupported(err error) bool {
 // 迁移准备阶段的互斥锁
 const (
 	migrateLockPrefix = "gormx:migrate:"
-	// 拿不到锁说明别的实例正在准备迁移，直接跳过本轮，不等待
-	migrateLockWaitSeconds = 0
 	// MySQL 对用户锁名的长度限制是 64
 	migrateLockNameMaxLen = 64
 )
+
+// migrateLockWait 等待其他实例释放迁移锁的最长时间，超时返回 ErrMigrationInProgress
+var migrateLockWait = time.Minute
+
+// ErrMigrationInProgress 该表有其他变更正在执行，本次变更没有执行，需等其完成后再次调用 Start
+var ErrMigrationInProgress = errors.New("another migration of this table is in progress")
 
 func (m *Migration) migrateLockName() string {
 	name := migrateLockPrefix + m.TableName
@@ -388,13 +386,12 @@ func (m *Migration) withMigrateLock(fn func() error) error {
 
 	lockName := m.migrateLockName()
 	var locked sql.NullInt64
-	err = conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", lockName, migrateLockWaitSeconds).Scan(&locked)
+	err = conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", lockName, int(migrateLockWait.Seconds())).Scan(&locked)
 	if err != nil {
 		return fmt.Errorf("acquire migrate lock %s failed: %w", lockName, err)
 	}
 	if !locked.Valid || locked.Int64 != 1 {
-		logx.Warn(ctx, "another migration on "+m.TableName+" is preparing, skip this round")
-		return nil
+		return fmt.Errorf("start migration of %s failed: %w", m.TableName, ErrMigrationInProgress)
 	}
 	defer func() {
 		var released sql.NullInt64
@@ -435,18 +432,6 @@ func (m *Migration) checkIDColumn(tx *gorm.DB) error {
 // 中间的 CREATE/ALTER/DROP TABLE 都会隐式提交，事务不但没有保护作用，
 // 还会让人误以为失败可以回滚。DDL 无法回滚，只能在失败时显式清理影子表。
 func (m *Migration) prepareCopyMigration() error {
-	// 如果存在迁移中的任务，则停止，需等待先前的迁移任务完成才能继续
-	var count int64
-	if err := m.DB.Model(&migrationLog{}).
-		Where("old_table_name = ?", m.TableName).
-		Where("status = ?", migrationStatus_in_progress).
-		Count(&count).Error; err != nil {
-		return fmt.Errorf("count in-progress migration of %s failed: %w", m.TableName, err)
-	}
-	if count > 0 {
-		logx.Warn(context.Background(), "wait old migration proccess completed")
-		return nil
-	}
 	// 建影子表之前先校验表结构，不满足直接失败，不留任何中间产物
 	if err := m.checkIDColumn(m.DB); err != nil {
 		return err
@@ -493,19 +478,6 @@ func (m *Migration) prepareCopyMigration() error {
 		dropShadow()
 		return errors.New("there is no need to migrate")
 	}
-	// 获取原表最大id，作为历史数据回填的终点
-	// 这里的错误必须显式处理：一旦失败而 EndID 静默留在 0，
-	// 回填首轮就会满足 StartID == EndID 而判定“迁移完成”，
-	// 直接把空的影子表切换成正式表
-	// 原表为空时 ErrRecordNotFound 属于正常情况，EndID 为 0 即是正确结果
-	var dstPrimary struct {
-		ID int64 `gorm:"column:id"`
-	}
-	if err := m.DB.Table(m.TableName).Order("id desc").Take(&dstPrimary).Error; err != nil &&
-		!errors.Is(err, gorm.ErrRecordNotFound) {
-		dropShadow()
-		return fmt.Errorf("get max id of %s failed: %w", m.TableName, err)
-	}
 	// 获取原表数据的总条数
 	var total int64
 	if err := m.DB.Table(m.TableName).Count(&total).Error; err != nil {
@@ -518,24 +490,78 @@ func (m *Migration) prepareCopyMigration() error {
 		NewTableName:     newTableName,
 		Status:           migrationStatus_in_progress,
 		StartID:          0,
-		EndID:            dstPrimary.ID,
+		EndID:            endIDUndetermined,
 		TotalRecords:     total,
 		CompletedRecords: 0,
+		AlterSQL:         m.normalizedAlterSQL(),
 	}).Error; err != nil {
 		dropShadow()
 		return fmt.Errorf("create migration log failed: %w", err)
 	}
-	// 本实例立即开始双写，不必等定时刷新
-	storeShadowTable(m.TableName, newTableName)
 	return nil
 }
 
+// endIDUndetermined 表示回填终点尚未确定，登记迁移时使用
+const endIDUndetermined = -1
+
+// determineEndID 确定历史数据的回填终点，即原表当前的最大 id
+//
+// 必须在登记迁移之后执行，并使用加锁读，这样每一行都有着落：
+//   - 登记之后才检查迁移状态的写入，会双写
+//   - 登记之前就检查过的写入，没有双写，但必然先执行了写入：
+//     已提交的能直接读到，未提交的加锁读会等它结束
+//
+// 若在登记之前确定，两者之间插入的行既没有双写，也不在回填范围内，切换后就会丢失
+func (m *Migration) determineEndID(tx *gorm.DB, logID int64) error {
+	// 原表为空时没有记录，终点为 0
+	var last []struct {
+		ID int64 `gorm:"column:id"`
+	}
+	if err := tx.Table(m.TableName).
+		Clauses(clause.Locking{Strength: "SHARE"}).
+		Select("id").Order("id desc").Limit(1).
+		Find(&last).Error; err != nil {
+		return fmt.Errorf("get max id of %s failed: %w", m.TableName, err)
+	}
+	var endID int64
+	if len(last) > 0 {
+		endID = last[0].ID
+	}
+	return tx.Model(&migrationLog{}).Where("id = ?", logID).Update("end_id", endID).Error
+}
+
+// normalizedAlterSQL 去掉首尾空白与分号，用于比较两次变更是否相同
+func (m *Migration) normalizedAlterSQL() string {
+	return strings.TrimRight(strings.TrimSpace(m.AlterSQL), "; \t\r\n")
+}
+
 // Start 开始迁移
+//
+// 返回 nil 表示变更已通过 online ddl 完成，或复制表迁移已在后台进行。
+// 该表有其他变更正在执行时返回 ErrMigrationInProgress，本次变更不会执行
 func (m *Migration) Start() error {
 	// 迁移状态表，记录迁移中间表的名称，进行状态以及进度
 	m.DB.Migrator().AutoMigrate(&migrationLog{})
 	if m.AlterSQL == "" {
 		return errors.New("no alter sql to exec")
+	}
+	return m.withMigrateLock(m.startLocked)
+}
+
+// startLocked 执行变更，调用方必须先持有迁移锁
+func (m *Migration) startLocked() error {
+	// 已有迁移时不能再执行变更：即使能走 online ddl，也会在切换后被旧结构的影子表覆盖
+	record, err := m.queryMigrationLog(context.Background(), migrationStatus_in_progress)
+	if err != nil {
+		return fmt.Errorf("query in-progress migration of %s failed: %w", m.TableName, err)
+	}
+	if record != nil {
+		// 不论是不是同一个变更都要续跑，否则中断的迁移永远不会结束
+		go m.backfillLoop()
+		if record.AlterSQL != m.normalizedAlterSQL() {
+			return fmt.Errorf("start migration of %s failed: %w", m.TableName, ErrMigrationInProgress)
+		}
+		return nil
 	}
 	// 先判断是否支持online ddl，即不阻塞DML的操作
 	// 如
@@ -545,7 +571,7 @@ func (m *Migration) Start() error {
 	// CHANGE COLUMN username user_name VARCHAR(100),
 	// ADD INDEX idx_email (email),ALGORITHM=INPLACE, LOCK=NONE;
 	// 如果不支持online ddl，mysql会报错
-	alterSql := strings.TrimRight(m.AlterSQL, ";")
+	alterSql := m.normalizedAlterSQL()
 	alterSqlLower := strings.ToLower(alterSql)
 	if strings.Contains(alterSqlLower, "partition by") {
 		if strings.Contains(alterSqlLower, "add ") ||
@@ -561,152 +587,243 @@ func (m *Migration) Start() error {
 		alterSql = alterSql + ",ALGORITHM=INPLACE,LOCK=NONE;"
 	}
 
-	err := m.DB.Exec(alterSql).Error
+	err = m.DB.Exec(alterSql).Error
+	if err == nil {
+		return nil
+	}
 	// 只有 MySQL 明确报出“不支持该 online ddl 算法”时才回退到复制表迁移
-	if err != nil {
-		if !isOnlineDDLUnsupported(err) {
-			return fmt.Errorf("online ddl of %s failed: %w", m.TableName, err)
+	if !isOnlineDDLUnsupported(err) {
+		return fmt.Errorf("online ddl of %s failed: %w", m.TableName, err)
+	}
+	if err := m.prepareCopyMigration(); err != nil {
+		return err
+	}
+	go m.backfillLoop()
+	return nil
+}
+
+// backfillMaxFailures 回填连续失败多少次后停止。等待时间从 100ms 起逐次加倍，合计约 50 秒
+const backfillMaxFailures = 10
+
+// backfillLoop 分批回填历史数据并切换工作表，直到迁移完成
+//
+// 出错时等待后重试，成功一次即重新计数。连续失败达到上限后停止，
+// 此时迁移仍为进行中、双写继续，再次调用 Start 即可续跑
+func (m *Migration) backfillLoop() {
+	failures := 0
+	for {
+		done, err := m.backfillBatch()
+		if err != nil {
+			failures++
+			logx.Error(context.Background(),
+				fmt.Sprintf("backfill table %s failed (%d/%d)", m.TableName, failures, backfillMaxFailures),
+				logx.Err(err))
+			if failures >= backfillMaxFailures {
+				return
+			}
+			time.Sleep(time.Millisecond * 100 << (failures - 1))
+			continue
 		}
-		if err := m.withMigrateLock(m.prepareCopyMigration); err != nil {
+		if done {
+			return
+		}
+		failures = 0
+	}
+}
+
+// backfillBatch 回填一批数据，全部回填后切换工作表。
+// done 表示已没有进行中的迁移
+func (m *Migration) backfillBatch() (done bool, err error) {
+	record, err := m.queryMigrationLog(context.Background(), migrationStatus_in_progress)
+	if err != nil {
+		return false, fmt.Errorf("query in-progress migration failed: %w", err)
+	}
+	if record == nil {
+		return true, nil
+	}
+	// 启动迁移，事务保证数据完整性
+	err = m.DB.Transaction(func(tx *gorm.DB) error {
+		// 多个实例依次回填。只锁本表的这条记录，不影响其他表的迁移
+		var migratitonDetail migrationLog
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", record.ID).
+			Take(&migratitonDetail).Error; err != nil {
+			return fmt.Errorf("lock migration log failed: %w", err)
+		}
+		if migratitonDetail.Status != migrationStatus_in_progress {
+			// 等锁期间其他实例已经完成
+			done = true
+			return nil
+		}
+		switched, err := m.alreadySwitched(tx, &migratitonDetail)
+		if err != nil {
 			return err
 		}
-	}
-	// 启动进程(迁移历史数据)
-	go func() {
-		for {
-			// 判断表是否存在未完成的迁移任务
-			if m.GetMigrateTempTable(migrationStatus_in_progress) == "" {
-				break
-			}
-			// 启动迁移，事务保证数据完整性
-			err := m.DB.Transaction(func(tx *gorm.DB) error {
-				tx.Clauses(clause.Locking{Strength: "UPDATE"}).Find(&migrationLog{}) // for update保证顺序执行
-				// 获取当前迁移进度
-				var migratitonDetail migrationLog
-				tx.Model(&migrationLog{}).
-					Where("old_table_name = ?", m.TableName).
-					Where("status = ?", migrationStatus_in_progress).
-					Take(&migratitonDetail)
-				// 获取新的200条
-				// 加共享锁，避免以下时序导致影子表永久停留在旧值：
-				// 回填读到旧值 -> 业务更新原表并双写影子表(此时行还没插入，影响 0 行)
-				// -> 回填把刚读到的旧值插入影子表。
-				// 业务事务会先持有源行的排他锁，加共享锁后这里会等它提交，读到的就是新值
-				var oldRecords []map[string]interface{}
-				err := tx.Table(m.TableName).
-					Clauses(clause.Locking{Strength: "SHARE"}).
-					Where("id >= ? AND id <= ?", migratitonDetail.StartID, migratitonDetail.EndID).
-					Order("id asc").
-					Limit(200).Find(&oldRecords).Error
-				if err != nil {
-					logx.Error(context.Background(), "get old table records failed", logx.Err(err))
-				} else {
-					// 本轮没有数据可回填即视为完成
-					finished := len(oldRecords) == 0
-					if !finished { // 迁移中
-						// 批量插入新的200条数据
-						tx1 := tx.Table(migratitonDetail.NewTableName).
-							Clauses(clause.OnConflict{
-								Columns:   []clause.Column{{Name: "id"}},
-								DoUpdates: clause.Assignments(map[string]interface{}{"id": gorm.Expr("id")}),
-							}).
-							Create(&oldRecords)
-						if tx1.Error != nil {
-							logx.Error(context.Background(), "migrate history records failed", logx.Err(tx1.Error))
-							return errors.New("migrate history records failed")
-						}
-						// 获取批次记录的最大id
-						var maxID int64
-						{
-							val := reflect.ValueOf(oldRecords[len(oldRecords)-1]["id"])
-							kind := val.Kind()
-							if kind >= reflect.Int && kind <= reflect.Int64 {
-								maxID = val.Int()
-							} else if kind >= reflect.Uint && kind <= reflect.Uint64 {
-								maxID = int64(val.Uint())
-							}
-						}
-						if maxID <= migratitonDetail.StartID {
-							// 游标无法继续推进，说明 [StartID, EndID] 区间内只剩已回填过的那一行
-							// （典型场景是 EndID 对应的行在快照之后被删除）。
-							// 此时若继续循环，每轮都会读到同一行、游标原地不动，
-							// 迁移永远不会结束，只是以 100ms 为周期空转
-							finished = true
-						} else {
-							// 更新已更新条数
-							tx.Model(&migrationLog{}).
-								Where("id = ?", migratitonDetail.ID).
-								Updates(map[string]interface{}{
-									"start_id":          maxID,
-									"completed_records": gorm.Expr("completed_records + ?", tx1.RowsAffected),
-								})
-						}
-					}
-					if finished { // 迁移完成
-						// 切换前的兜底校验：原表有数据而影子表为空，
-						// 说明回填从未真正执行，此时切换会让线上表瞬间变空。
-						// 必须放在更新状态之前——RENAME 是 DDL，会隐式提交前面的更新，
-						// 一旦走到那一步就回滚不掉了
-						var srcCount, dstCount int64
-						if err := tx.Table(m.TableName).Count(&srcCount).Error; err != nil {
-							return fmt.Errorf("count %s failed: %w", m.TableName, err)
-						}
-						if err := tx.Table(migratitonDetail.NewTableName).Count(&dstCount).Error; err != nil {
-							return fmt.Errorf("count %s failed: %w", migratitonDetail.NewTableName, err)
-						}
-						if srcCount > 0 && dstCount == 0 {
-							logx.Error(context.Background(), fmt.Sprintf(
-								"refuse to switch table %s: source has %d rows but %s is empty",
-								m.TableName, srcCount, migratitonDetail.NewTableName,
-							))
-							return fmt.Errorf("refuse to switch table %s: shadow table %s is empty",
-								m.TableName, migratitonDetail.NewTableName)
-						}
-						if srcCount != dstCount {
-							// 不阻断切换：新增唯一索引等变更会合法地减少行数，
-							// 但两边不一致值得记录下来供事后核对
-							logx.Warn(context.Background(), fmt.Sprintf(
-								"table %s row count mismatch before switch: source=%d shadow=%d",
-								m.TableName, srcCount, dstCount,
-							))
-						}
-						// 必须先切换工作表、再标记完成，顺序不能颠倒。
-						//
-						// RENAME 是 DDL，会先隐式提交前面的 DML，再去申请两张表的排他元数据锁，
-						// 而这把锁要等所有正在写这两张表的事务提交后才能拿到。
-						// 若先把状态改成已完成，那条 UPDATE 会随隐式提交立刻对外可见，
-						// 于是这段等待期内的业务写入：语句仍然落在旧表（尚未改名），
-						// Hook 却查到“已完成”而跳过双写 —— 这些更新只留在旧表里，
-						// 旧表随即变成备份表，线上表就永久停留在旧值
-						oldTableBackupName := fmt.Sprintf(m.TableName+"_old_%d", time.Now().UnixMilli())
-						switchSQL := fmt.Sprintf("RENAME TABLE `%s` TO `%s`, `%s` TO `%s`",
-							m.TableName, oldTableBackupName,
-							migratitonDetail.NewTableName, m.TableName,
-						)
-						if err := tx.Exec(switchSQL).Error; err != nil {
-							return err
-						}
-						if err := tx.Model(&migrationLog{}).
-							Where("id = ?", migratitonDetail.ID).
-							Updates(map[string]interface{}{
-								"status":                migrationStatus_completed,
-								"old_table_backup_name": oldTableBackupName,
-							}).Error; err != nil {
-							logx.Error(context.Background(), "change migration status failed", logx.Err(err))
-							return errors.New("change migration status failed")
-						}
-						// 切换已完成，立即停止双写
-						storeShadowTable(m.TableName, "")
-					}
-				}
-				return nil
-			})
-			if err != nil {
-				break
-			}
-			// 休眠100ms
-			time.Sleep(time.Millisecond * 100)
+		if switched {
+			// 上次切换后没来得及标记，补上即可
+			done = true
+			return markCompleted(tx, migratitonDetail.ID)
 		}
-	}()
+		if migratitonDetail.EndID == endIDUndetermined {
+			// 确定后立即提交、下一轮再回填，尽快释放锁
+			return m.determineEndID(tx, migratitonDetail.ID)
+		}
+		// 获取新的200条
+		// 加共享锁，避免以下时序导致影子表永久停留在旧值：
+		// 回填读到旧值 -> 业务更新原表并双写影子表(此时行还没插入，影响 0 行)
+		// -> 回填把刚读到的旧值插入影子表。
+		// 业务事务会先持有源行的排他锁，加共享锁后这里会等它提交，读到的就是新值
+		var oldRecords []map[string]interface{}
+		err = tx.Table(m.TableName).
+			Clauses(clause.Locking{Strength: "SHARE"}).
+			Where("id >= ? AND id <= ?", migratitonDetail.StartID, migratitonDetail.EndID).
+			Order("id asc").
+			Limit(200).Find(&oldRecords).Error
+		if err != nil {
+			return fmt.Errorf("get old table records failed: %w", err)
+		}
+		// 本轮没有数据可回填即视为完成
+		finished := len(oldRecords) == 0
+		if !finished { // 迁移中
+			// 批量插入新的200条数据
+			tx1 := tx.Table(migratitonDetail.NewTableName).
+				Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "id"}},
+					DoUpdates: clause.Assignments(map[string]interface{}{"id": gorm.Expr("id")}),
+				}).
+				Create(&oldRecords)
+			if tx1.Error != nil {
+				return fmt.Errorf("migrate history records failed: %w", tx1.Error)
+			}
+			// 获取批次记录的最大id
+			var maxID int64
+			{
+				val := reflect.ValueOf(oldRecords[len(oldRecords)-1]["id"])
+				kind := val.Kind()
+				if kind >= reflect.Int && kind <= reflect.Int64 {
+					maxID = val.Int()
+				} else if kind >= reflect.Uint && kind <= reflect.Uint64 {
+					maxID = int64(val.Uint())
+				}
+			}
+			if maxID <= migratitonDetail.StartID {
+				// 游标无法继续推进，说明 [StartID, EndID] 区间内只剩已回填过的那一行
+				// （典型场景是 EndID 对应的行在快照之后被删除）。
+				// 此时若继续循环，每轮都会读到同一行、游标原地不动，
+				// 迁移永远不会结束，只是以 100ms 为周期空转
+				finished = true
+			} else {
+				// 更新已更新条数
+				if err := tx.Model(&migrationLog{}).
+					Where("id = ?", migratitonDetail.ID).
+					Updates(map[string]interface{}{
+						"start_id":          maxID,
+						"completed_records": gorm.Expr("completed_records + ?", tx1.RowsAffected),
+					}).Error; err != nil {
+					return fmt.Errorf("update backfill progress failed: %w", err)
+				}
+			}
+		}
+		if finished { // 迁移完成
+			// 切换前的兜底校验：原表有数据而影子表为空，
+			// 说明回填从未真正执行，此时切换会让线上表瞬间变空。
+			// 必须放在更新状态之前——RENAME 是 DDL，会隐式提交前面的更新，
+			// 一旦走到那一步就回滚不掉了
+			var srcCount, dstCount int64
+			if err := tx.Table(m.TableName).Count(&srcCount).Error; err != nil {
+				return fmt.Errorf("count %s failed: %w", m.TableName, err)
+			}
+			if err := tx.Table(migratitonDetail.NewTableName).Count(&dstCount).Error; err != nil {
+				return fmt.Errorf("count %s failed: %w", migratitonDetail.NewTableName, err)
+			}
+			if srcCount > 0 && dstCount == 0 {
+				return fmt.Errorf("refuse to switch table %s: source has %d rows but shadow table %s is empty",
+					m.TableName, srcCount, migratitonDetail.NewTableName)
+			}
+			if srcCount != dstCount {
+				// 不阻断切换：新增唯一索引等变更会合法地减少行数，
+				// 但两边不一致值得记录下来供事后核对
+				logx.Warn(context.Background(), fmt.Sprintf(
+					"table %s row count mismatch before switch: source=%d shadow=%d",
+					m.TableName, srcCount, dstCount,
+				))
+			}
+			// 必须先切换工作表、再标记完成，顺序不能颠倒。
+			//
+			// RENAME 是 DDL，会先隐式提交前面的 DML，再去申请两张表的排他元数据锁，
+			// 而这把锁要等所有正在写这两张表的事务提交后才能拿到。
+			// 若先把状态改成已完成，那条 UPDATE 会随隐式提交立刻对外可见，
+			// 于是这段等待期内的业务写入：语句仍然落在旧表（尚未改名），
+			// Hook 却查到“已完成”而跳过双写 —— 这些更新只留在旧表里，
+			// 旧表随即变成备份表，线上表就永久停留在旧值
+			//
+			// 备份表名则要先记下，它会随隐式提交一起生效，
+			// 这样即使切换后崩溃，也能据此识别出已经切换，见 alreadySwitched。
+			// 上次切换失败时沿用已记下的名字，避免多个实例互相覆盖
+			oldTableBackupName := migratitonDetail.OldTableBackupName
+			if oldTableBackupName == "" {
+				oldTableBackupName = fmt.Sprintf("%s_old_%d", m.TableName, time.Now().UnixMilli())
+				if err := tx.Model(&migrationLog{}).
+					Where("id = ?", migratitonDetail.ID).
+					Update("old_table_backup_name", oldTableBackupName).Error; err != nil {
+					return fmt.Errorf("record backup table name failed: %w", err)
+				}
+			}
+			switchSQL := fmt.Sprintf("RENAME TABLE `%s` TO `%s`, `%s` TO `%s`",
+				m.TableName, oldTableBackupName,
+				migratitonDetail.NewTableName, m.TableName,
+			)
+			if err := tx.Exec(switchSQL).Error; err != nil {
+				return err
+			}
+			if err := markCompleted(tx, migratitonDetail.ID); err != nil {
+				return err
+			}
+			done = true
+		}
+		// 休眠100ms
+		time.Sleep(time.Millisecond * 100)
+		return nil
+	})
+	return done, err
+}
+
+// alreadySwitched 判断工作表是否已经切换、只是还没标记完成
+//
+// RENAME 是原子的：备份表已存在而影子表已消失，即说明切换成功
+func (m *Migration) alreadySwitched(tx *gorm.DB, record *migrationLog) (bool, error) {
+	if record.OldTableBackupName == "" {
+		// 从未尝试过切换
+		return false, nil
+	}
+	backupExists, err := tableExists(tx, record.OldTableBackupName)
+	if err != nil || !backupExists {
+		return false, err
+	}
+	shadowExists, err := tableExists(tx, record.NewTableName)
+	return err == nil && !shadowExists, err
+}
+
+// tableExists 判断当前库中是否存在指定的表。不用 Migrator().HasTable，它会忽略查询错误
+func tableExists(tx *gorm.DB, table string) (bool, error) {
+	var count int64
+	err := tx.Table("information_schema.TABLES").
+		Where("TABLE_SCHEMA = DATABASE()").
+		Where("TABLE_NAME = ?", table).
+		Count(&count).Error
+	if err != nil {
+		return false, fmt.Errorf("check table %s failed: %w", table, err)
+	}
+	return count > 0, nil
+}
+
+// markCompleted 标记迁移完成，各实例随即停止双写
+func markCompleted(tx *gorm.DB, logID int64) error {
+	err := tx.Model(&migrationLog{}).
+		Where("id = ?", logID).
+		Update("status", migrationStatus_completed).Error
+	if err != nil {
+		return fmt.Errorf("change migration status failed: %w", err)
+	}
 	return nil
 }
