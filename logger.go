@@ -174,8 +174,9 @@ func (l mylogger) Trace(ctx context.Context, begin time.Time, fc func() (string,
 	if l.sqlHandler != nil {
 		sql, rows := fc()
 		mode, stripped := splitResolverMode(sql)
-		normalized, err := fingerprint.Normalize(stripped)
-		if err == nil {
+		// 不能命名为err，否则会遮蔽sql的执行错误，使SqlEvent.Err恒为nil
+		normalized, normalizeErr := fingerprint.Normalize(stripped)
+		if normalizeErr == nil {
 			l.sqlHandler(SqlEvent{
 				Fingerprint: normalized,
 				Elapsed:     elapsed,
