@@ -1,0 +1,63 @@
+name: Release
+
+# 推送 v 开头的 tag 时，测试通过后自动发布 release
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # 端口和密码与测试代码中的一致
+      mysql:
+        image: mysql:8.2
+        env:
+          MYSQL_ROOT_PASSWORD: "123456"
+        ports:
+          - 13306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -p123456"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # 需要完整历史来生成更新说明
+      - name: 发布 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          # 更新说明为上一个 tag 以来的提交
+          if prev=$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null); then
+            range="$prev..$tag"
+          else
+            range="$tag"
+          fi
+          git log --no-merges --format='- %s (%h)' "$range" > "$RUNNER_TEMP/notes.md"
+          # 带后缀的版本（如 v1.0.0-rc.1）标记为预发布
+          args=()
+          if [[ "$tag" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$tag" --verify-tag --title "$tag" --notes-file "$RUNNER_TEMP/notes.md" "${args[@]}"
